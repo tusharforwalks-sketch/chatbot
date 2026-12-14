@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kiotel Chatbot — dev test page</title>
+</head>
+<body>
+
+<!-- Served only when APP_ENV=dev. Never give this page a production token. -->
+<h2>Kiotel Chatbot — dev test page</h2>
+
+<div style="border:1px solid #ccc; padding:10px; margin-bottom:10px; background:#f5f5f5;">
+  <div style="margin-bottom:8px;">
+    <label for="apiKey"><b>API token:</b></label>
+    <input type="password" id="apiKey" placeholder="Bearer token (API_TOKEN)" style="width:300px;" autocomplete="off">
+  </div>
+  <div style="margin-bottom:8px;">
+    <label for="userRole"><b>User role:</b></label>
+    <select id="userRole">
+      <option value="user">user (dashboard docs, tickets)</option>
+      <option value="agent">agent (+ property document Q&amp;A)</option>
+      <option value="admin">admin (+ live data queries)</option>
+      <option value="customer">customer (live data queries)</option>
+    </select>
+  </div>
+  <div>
+    <label for="deviceId"><b>Device ID:</b></label>
+    <input type="text" id="deviceId" placeholder="e.g. device-001 (property document Q&amp;A only)" style="width:300px;">
+  </div>
+</div>
+
+<div id="messages" style="height:400px; overflow-y:auto; border:1px solid #ccc; padding:10px; margin-bottom:10px; background:#fafafa;"></div>
+
+<div>
+  <textarea id="input" rows="3" cols="60" placeholder="Type your message..."></textarea>
+  <br>
+  <button id="sendBtn">Send</button>
+  <button id="clearBtn">Clear</button>
+</div>
+
+<p><small>Intent: <span id="intent">—</span> | Session: <span id="session">—</span></small></p>
+
+<script>
+var sessionId = null;
+var GREETING = "Hello! I'm the Kiotel assistant. How can I help you?";
+
+window.addEventListener('DOMContentLoaded', function() {
+  // The token is kept only for this tab (sessionStorage), never persisted.
+  var savedKey = sessionStorage.getItem('kiotel_chatbot_api_key');
+  if (savedKey) document.getElementById('apiKey').value = savedKey;
+  var savedRole = localStorage.getItem('kiotel_chatbot_user_role');
+  if (savedRole) document.getElementById('userRole').value = savedRole;
+  var savedDevice = localStorage.getItem('kiotel_chatbot_device_id');
+  if (savedDevice) document.getElementById('deviceId').value = savedDevice;
+  appendMessage('Assistant', GREETING);
+  document.getElementById('sendBtn').addEventListener('click', sendMessage);
+  document.getElementById('clearBtn').addEventListener('click', clearChat);
+});
+
+document.getElementById('input').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+function authHeaders() {
+  var apiKey = document.getElementById('apiKey').value.trim();
+  var headers = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    headers['Authorization'] = 'Bearer ' + apiKey;
+    sessionStorage.setItem('kiotel_chatbot_api_key', apiKey);
+  }
+  return headers;
+}
+
+function currentMetadata() {
+  var userRole = document.getElementById('userRole').value;
+  var deviceId = document.getElementById('deviceId').value.trim();
+  localStorage.setItem('kiotel_chatbot_user_role', userRole);
+  localStorage.setItem('kiotel_chatbot_device_id', deviceId);
+  var metadata = { user_role: userRole };
+  if (deviceId) metadata.device_id = deviceId;
+  return metadata;
+}
+
+function sendMessage() {
+  var text = document.getElementById('input').value.trim();
+  if (!text) return;
+
+  appendMessage('You', text);
+  document.getElementById('input').value = '';
+  appendMessage('Assistant', '');
+
+  var fullText = '';
+  var body = { message: text, metadata: currentMetadata() };
+  if (sessionId) body.session_id = sessionId;
+
+  fetch('/chat', { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) })
+  .then(function(response) {
+    if (!response.ok) {
+      return response.json().then(function(err) {
+        throw new Error('HTTP ' + response.status + ': ' + JSON.stringify(err.detail) + ' (' + err.code + ')');
+      });
+    }
+    var reader = response.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = '';
+
+    function readChunk() {
+      return reader.read().then(function(result) {
+        if (result.done) return;
+        buffer += decoder.decode(result.value, { stream: true });
+        var parts = buffer.split('\n\n');
+        buffer = parts.pop();
+        parts.forEach(function(line) {
+          if (!line.startsWith('data:')) return;
+          var dataStr = line.slice(5).trim();
+          if (dataStr === '[DONE]') return;
+          try {
+            var event = JSON.parse(dataStr);
+            if (event.type === 'metadata') {
+              sessionId = event.session_id || sessionId;
+              document.getElementById('intent').textContent = event.intent || '—';
+              document.getElementById('session').textContent = sessionId ? sessionId.slice(0, 8) : '—';
+            } else if (event.type === 'chunk') {
+              fullText += event.text;
+              updateLastMessage('Assistant', fullText);
+            } else if (event.type === 'error') {
+              updateLastMessage('Error', event.message || 'Unknown error');
+            }
+          } catch (e) {
+            console.error('Failed to parse SSE event', e);
+          }
+        });
+        return readChunk();
+      });
+    }
+    return readChunk();
+  })
+  .catch(function(err) {
+    updateLastMessage('Error', err.message || 'Unknown error');
+  });
+}
+
+// Model output is untrusted: always rendered as text, never as HTML.
+function renderInto(p, sender, text) {
+  p.textContent = '';
+  var b = document.createElement('b');
+  b.textContent = sender + ': ';
+  p.appendChild(b);
+  var span = document.createElement('span');
+  span.style.whiteSpace = 'pre-wrap';
+  span.textContent = (text || '').toString();
+  p.appendChild(span);
+}
+
+function appendMessage(sender, text) {
+  var box = document.getElementById('messages');
+  var p = document.createElement('p');
+  renderInto(p, sender, text);
+  box.appendChild(p);
+  box.scrollTop = box.scrollHeight;
+}
+
+function updateLastMessage(sender, text) {
+  var box = document.getElementById('messages');
+  renderInto(box.lastChild, sender, text);
+  box.scrollTop = box.scrollHeight;
+}
+
+function clearChat() {
+  if (sessionId) {
+    var meta = currentMetadata();
+    var qs = '?user_role=' + encodeURIComponent(meta.user_role) +
+             (meta.device_id ? '&device_id=' + encodeURIComponent(meta.device_id) : '');
+    fetch('/session/' + encodeURIComponent(sessionId) + qs, { method: 'DELETE', headers: authHeaders() });
+  }
+  sessionId = null;
+  document.getElementById('messages').textContent = '';
+  appendMessage('Assistant', GREETING);
+  document.getElementById('intent').textContent = '—';
+  document.getElementById('session').textContent = '—';
+}
+</script>
+
+</body>
+</html>

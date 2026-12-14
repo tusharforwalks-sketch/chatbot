@@ -1,0 +1,26 @@
+# Secrets never enter an image
+.env
+.env.*
+!.env.example
+**/.env
+
+# VCS, caches, local tooling
+.git
+.claude
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.venv
+**/venv
+**/.vscode
+
+# Runtime data and non-runtime material
+logs
+**/logs
+tests
+**/tests
+src
+deploy
+**/evaluation_results
+*.md

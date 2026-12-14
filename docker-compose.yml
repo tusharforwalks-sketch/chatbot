@@ -1,0 +1,221 @@
+# Kiotel Chatbot stack.
+#
+# Secrets policy: nothing secret is written in this file or in any image.
+# Every credential comes from the repo-root .env (copy .env.example), and
+# each container receives ONLY the variables it needs -- no `env_file: .env`
+# blanket, so e.g. doc_chat never sees the chatbot's API_TOKEN.
+# Required values use ${VAR:?...}: `docker compose` refuses to start when
+# one is missing, instead of silently running an unauthenticated service.
+#
+# Network policy: only kiotel_chatbot publishes a port, bound to loopback by
+# default. Put a TLS-terminating reverse proxy in front of it
+# (deploy/nginx/chatbot.conf). Every other service is reachable only on the
+# internal compose network.
+#
+# No database runs here and no database credentials exist here: all data
+# access goes through mcp-backend-service (MCP_BACKEND_URL).
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+x-llm-env: &llm-env
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+  LLM_BASE_URL: ${LLM_BASE_URL:?set LLM_BASE_URL in .env}
+  LLM_API_KEY: ${LLM_API_KEY:?set LLM_API_KEY in .env}
+  LLM_MODEL: ${LLM_MODEL:?set LLM_MODEL in .env}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-mcp-env: &mcp-env
+  MCP_BACKEND_URL: ${MCP_BACKEND_URL:?set MCP_BACKEND_URL in .env}
+  MCP_BACKEND_API_KEY: ${MCP_BACKEND_API_KEY:?set MCP_BACKEND_API_KEY in .env}
+
+services:
+
+  # ── Local receptionist model (greetings / small talk). Ollama has no auth:
+  #    never publish its port. ───────────────────────────────────────────────
+  ollama:
+    <<: *hardening
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    container_name: chatbot-ollama
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    environment:
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+    volumes:
+      - ollama_data:/root/.ollama
+      - ./scripts/ollama-entrypoint.sh:/entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Dashboard documentation RAG (internal only) ─────────────────────────────
+  kiotel_rag:
+    <<: *hardening
+    build:
+      context: ./services/kiotel_dashboard_step_guide
+    container_name: kiotel-rag-api
+    environment:
+      <<: [*llm-env, *mcp-env]
+      API_KEYS: ${KIOTEL_RAG_API_KEY:?set KIOTEL_RAG_API_KEY in .env}
+      APP_ENV: ${APP_ENV:-production}
+    volumes:
+      - ./services/kiotel_dashboard_step_guide/data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── customer_module (QueryWeaver): NL -> SQL, executed by
+  #    mcp-backend-service. Internal only. ──────────────────────────────────
+  customer_module:
+    <<: *hardening
+    build:
+      context: ./services/customer_module
+    container_name: customer-module-api
+    command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: [*llm-env, *mcp-env]
+      API_KEYS: ${CUSTOMER_MODULE_API_KEY:?set CUSTOMER_MODULE_API_KEY in .env}
+      APP_ENV: ${APP_ENV:-production}
+      DEFAULT_ROW_LIMIT: ${CUSTOMER_MODULE_DEFAULT_ROW_LIMIT:-5}
+      EMBEDDING_MODEL: ${CUSTOMER_MODULE_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      RETRIEVAL_TOP_K: ${CUSTOMER_MODULE_RETRIEVAL_TOP_K:-6}
+      FASTEMBED_CACHE_PATH: /model_cache
+    volumes:
+      - customer_module_model_cache:/model_cache
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # One-off Vanna training (schema/examples -> mcp-backend-service):
+  #   docker compose --profile train run --rm customer_module_train
+  customer_module_train:
+    build:
+      context: ./services/customer_module
+    container_name: customer-module-train
+    command: ["python", "-m", "src.train_vanna"]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: [*llm-env, *mcp-env]
+      EMBEDDING_MODEL: ${CUSTOMER_MODULE_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      RETRIEVAL_TOP_K: ${CUSTOMER_MODULE_RETRIEVAL_TOP_K:-6}
+      FASTEMBED_CACHE_PATH: /model_cache
+    volumes:
+      - customer_module_model_cache:/model_cache
+    profiles:
+      - train
+
+  # ── doc_chat: per-device property document Q&A (internal only) ─────────────
+  doc_chat:
+    <<: *hardening
+    build:
+      context: ./services/workflow
+    container_name: doc-chat-api
+    environment:
+      <<: [*llm-env, *mcp-env]
+      API_KEYS: ${DOC_CHAT_API_KEY:?set DOC_CHAT_API_KEY in .env}
+      APP_ENV: ${APP_ENV:-production}
+      # Comma-separated roles doc_chat accepts; keep in step with the
+      # chatbot's PROPERTY_DOCS_ROLES.
+      REQUIRED_USER_ROLE: ${PROPERTY_DOCS_ROLES:-agent,admin}
+      # Server-to-server only: no browser origin needs CORS here.
+      CORS_ALLOW_ORIGINS: ""
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Kiotel Chatbot (the only published service) ─────────────────────────────
+  kiotel_chatbot:
+    <<: *hardening
+    build:
+      context: .
+    container_name: kiotel-chatbot
+    ports:
+      # Loopback by default -- expose publicly only through the TLS proxy.
+      - "${CHATBOT_BIND_ADDRESS:-127.0.0.1}:${CHATBOT_PORT:-8010}:8000"
+    environment:
+      <<: [*llm-env, *mcp-env]
+      APP_ENV: ${APP_ENV:-production}
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+      API_TOKEN_ROLES: ${API_TOKEN_ROLES:-user,agent,admin,customer}
+      # Browser origins allowed to call the API (comma-separated).
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-https://kdashboard.porygonlabs.dev,https://kioteldashboard.kiotel.co}
+      # Addresses allowed to set X-Forwarded-For (your reverse proxy).
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      CHAT_RATE_LIMIT_MAX_REQUESTS: ${CHAT_RATE_LIMIT_MAX_REQUESTS:-20}
+      CHAT_RATE_LIMIT_WINDOW_SECONDS: ${CHAT_RATE_LIMIT_WINDOW_SECONDS:-60}
+      KIOTEL_RAG_URL: http://kiotel_rag:8000
+      KIOTEL_RAG_API_KEY: ${KIOTEL_RAG_API_KEY:?set KIOTEL_RAG_API_KEY in .env}
+      CUSTOMER_MODULE_URL: http://customer_module:8000
+      CUSTOMER_MODULE_API_KEY: ${CUSTOMER_MODULE_API_KEY:?set CUSTOMER_MODULE_API_KEY in .env}
+      DOC_CHAT_URL: http://doc_chat:8000
+      DOC_CHAT_API_KEY: ${DOC_CHAT_API_KEY:?set DOC_CHAT_API_KEY in .env}
+      PROPERTY_DOCS_ROLES: ${PROPERTY_DOCS_ROLES:-agent,admin}
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      kiotel_rag:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+      customer_module:
+        condition: service_healthy
+      doc_chat:
+        condition: service_healthy
+
+  # ── One-off jobs ────────────────────────────────────────────────────────────
+  ingest:
+    build:
+      context: ./services/kiotel_dashboard_step_guide
+    container_name: kiotel-ingest
+    command: python scripts/ingest.py
+    environment:
+      <<: [*llm-env, *mcp-env]
+    volumes:
+      - ./services/kiotel_dashboard_step_guide/data:/app/data
+    profiles:
+      - ingest
+
+  evaluate:
+    build:
+      context: ./services/kiotel_dashboard_step_guide
+    container_name: kiotel-evaluate
+    command: python scripts/evaluate.py
+    environment:
+      <<: [*llm-env, *mcp-env]
+      RAGAS_LLM_API_KEY: ${RAGAS_LLM_API_KEY:-}
+    volumes:
+      - ./services/kiotel_dashboard_step_guide/data:/app/data
+      - ./services/kiotel_dashboard_step_guide/evaluation_results:/app/evaluation_results
+    profiles:
+      - evaluate
+
+volumes:
+  ollama_data:
+  customer_module_model_cache:

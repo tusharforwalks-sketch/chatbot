@@ -1,0 +1,10 @@
+.env
+.env.*
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.vscode
+logs
+evaluation_results
